@@ -320,11 +320,11 @@ log("change:", change(f"--password {P[0]}", "RustDesk.toml", "password"), change
 user_server(signal.SIGSTOP); time.sleep(1)
 # E. a trusted-device store and a key confirmation that root's server does not know
 sh(f"sudo sed -i '' -e '/^trusted_devices_v2/d' {ROOTCFG}/RustDesk2.toml && (echo \"trusted_devices_v2 = '00placeholder'\"; sudo cat {ROOTCFG}/RustDesk2.toml) > /tmp/c2 && sudo cp /tmp/c2 {ROOTCFG}/RustDesk2.toml && rm /tmp/c2", True)
-before, idkey = files(), identity(); c2 = sh(f"sudo shasum {ROOTCFG}/RustDesk2.toml")
+before, idkey = files(), identity(); sums = lambda: sh(f"sudo shasum {ROOTCFG}/RustDesk.toml {ROOTCFG}/RustDesk2.toml").splitlines(); c2 = sums()
 root_logins("A, user at the console", P[0], CLI)
 after = files(); d = differing(before, after)
 expect("E, files changed by the logins", d, not d)
-v = sh(f"sudo shasum {ROOTCFG}/RustDesk2.toml") == c2; expect("E, RustDesk2.toml byte-identical", v, v)
+v = [a == b for a, b in zip(sums(), c2)]; expect("E, RustDesk.toml and RustDesk2.toml byte-identical", v, v == [True, True], True)
 v = identity() == idkey and idkey[0] == ID; expect("E, ID and key pair unchanged on disk", v, v)
 v = after["RustDesk2.toml"].get("trusted_devices_v2") == "00placeholder"; expect("E, trusted devices unchanged on disk", v, v)
 sh(f"sudo sed -i '' -e '/^trusted_devices_v2/d' {ROOTCFG}/RustDesk2.toml", True)
@@ -357,7 +357,33 @@ def one(a):
 with ThreadPoolExecutor(4) as x: got = list(x.map(one, addrs))
 expect("C, 4 logins at once with the new password", dict(Counter(got)), got == ["accepted as root"] * 4, True)
 root_logins("C, afterwards", P[3], P[2])
-user_server(signal.SIGCONT); time.sleep(6)
+# F. connections that have their salt already when the password changes
+gate = threading.Event(); waiting = []
+
+
+def late(pw):
+    def answer(): waiting.append(pw); gate.wait(60); return pw
+    for _ in range(60):
+        try: a = punch(HOST, ID, KEY)
+        except Exception: time.sleep(1); continue
+        if server_uid(a[1]) != {0}: time.sleep(1); continue
+        try: c = Conn(HOST, ID, KEY, answer, a); return "accepted as " + served_by(c)
+        except Exception as e: return str(e)
+    return "no route"
+
+
+NEWF = "e2e-Throwaway-10"
+with ThreadPoolExecutor(2) as x:
+    fs = [x.submit(late, p) for p in (NEWF, P[3])]
+    for _ in range(600):
+        if len(waiting) == 2: break
+        time.sleep(0.1)
+    log("F waiting at the password prompt:", len(waiting)); user_server(signal.SIGCONT)
+    log("change:", change(f"--password {NEWF}", "RustDesk.toml", "password")); gate.set()
+    r = [f.result() for f in fs]
+expect("F, waiting since before the change: new password", r[0], r[0] == "accepted as root", True)
+expect("F, waiting since before the change: old password", r[1], r[1].startswith("login: "), True)
+P[3] = NEWF; time.sleep(6)
 # D. a password set at the login window outlives an unrelated change that the user makes
 chown(0); time.sleep(3); log("== D, change at the login window:", cli(f"--password {P[4]}"))
 r, _ = login(0, P[4]); expect("D, password set at the login window", r, r == "accepted as root")

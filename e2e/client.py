@@ -73,6 +73,7 @@ class Conn:
         while self.user is None:
             x = self.read(); u = x.WhichOneof("union")
             if u == "hash":
+                if callable(password): password = password()  # waits here with the salt in hand
                 h = hashlib.sha256(password.encode() + x.hash.salt.encode()).digest()
                 l = m.Message(); q = l.login_request
                 q.username = id_; q.password = hashlib.sha256(h + x.hash.challenge.encode()).digest()

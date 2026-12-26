@@ -108,7 +108,7 @@ jobs:
         persist-credentials: false
         submodules: recursive
 
-    - run: git fetch -q --depth 1 origin d7732a889830792412a8c1e49ea9d96371c60070 && git checkout -q FETCH_HEAD -- src libs/base
+    - run: git fetch -q --depth 1 origin 80d666138d1caa9599094f82220f0dc05ad67851 && git checkout -q FETCH_HEAD -- src libs/base
 
     - name: Install prerequisites
       shell: bash
