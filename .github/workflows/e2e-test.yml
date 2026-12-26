@@ -49,7 +49,7 @@ jobs:
           sudo chown -R root:wheel /Applications/RustDesk.app
           codesign -dv /Applications/RustDesk.app 2>&1 | head -5 || true
           chmod +x art/hbbs/hbbs
-          python3 -m venv /tmp/v && /tmp/v/bin/pip -q install pynacl protobuf grpcio-tools
+          python3 -m venv /tmp/v && /tmp/v/bin/pip -q install pynacl protobuf grpcio-tools tomli
           cd e2e && /tmp/v/bin/python -m grpc_tools.protoc -I../libs/base/protos -I../libs/hbb_common/protos --python_out=. message.proto rendezvous.proto
       - name: Test
         run: cd e2e && /tmp/v/bin/python run.py ${{ matrix.build }} ../art/hbbs/hbbs

@@ -45,6 +45,7 @@ def sniff():
         sp, dp = struct.unpack(">HH", b[o:o + 4]); d = b[o + 8:]
         if not d: continue
         k = d[0] >> 3; t = s + us / 1e6
+        if b"(:test_hbbs:)" in d: continue  # hbbs probes itself every second
         if dp == 21116 and k in (6, 15): events.append((t, "register", lookup(sp)))
         elif sp == 21116 and k in (9, 12): events.append((t, "route", lookup(dp)))
 
@@ -181,6 +182,18 @@ def stored(k, f="RustDesk.toml"):
     return sh(f"sudo awk '/^{k} =/,/]$|.$/' {ROOTCFG}/{f} | shasum | cut -c1-10")
 
 
+def identity():
+    """The stored ID, decrypted (its nonce is random, so the bytes differ on every save), and a digest of the key pair."""
+    import base64, hashlib, tomli as tomllib
+    from nacl.secret import SecretBox
+    c = tomllib.loads(sh(f"sudo cat {ROOTCFG}/RustDesk.toml"))
+    uuid = re.search(r'"IOPlatformUUID" = "(.*?)"', sh("ioreg -rd1 -c IOPlatformExpertDevice")).group(1)
+    raw = base64.b64decode(c["enc_id"][2:] + "==")
+    try: i = SecretBox(uuid.encode()[:32].ljust(32, b"\0")).decrypt(raw[25:], raw[1:25]).decode()
+    except Exception as e: i = f"undecryptable ({type(e).__name__})"
+    return i, hashlib.sha256(repr(c["key_pair"]).encode()).hexdigest()[:10]
+
+
 def server_uid(port):
     o = sh(f"sudo lsof -nP -iTCP:{port} -Fpuc")
     return {int(u) for c, u in re.findall(r"c(.*)\nu(\d+)", o) if "RustDesk" in c}
@@ -221,7 +234,7 @@ rootpid = [p for u, p in servers() if u == 0]
 chown(0); time.sleep(3)
 r, held = login(0, PW); expect("login window, original password", r, r == "accepted as root")
 chown(UID); time.sleep(4)
-idkey = stored("enc_id"), stored("key_pair")
+idkey = identity(); log("ID stored for root is the test ID:", idkey[0] == ID, "| key pair digest", idkey[1])
 NEW = "e2e-Throwaway-2"
 log("change from the user's side:", change(f"--password {NEW}", "RustDesk.toml", "password")); afterchange = stored("password")
 chown(0)
@@ -230,7 +243,9 @@ r, _ = login(0, PW); expect("login window, old password", r, r.startswith("rejec
 expect("root's server was not restarted", [p for u, p in servers() if u == 0] == rootpid, [p for u, p in servers() if u == 0] == rootpid)
 time.sleep(8)
 v = held.alive() if held else None; expect("connection opened before the change is alive", v, bool(v))
-v = (stored("enc_id"), stored("key_pair")) == idkey; expect("ID and key pair unchanged on disk", v, v)
+now = identity()
+v = now[0] == idkey[0] == ID; expect("ID unchanged on disk", v, v)
+v = now[1] == idkey[1]; expect("key pair unchanged on disk", v, v)
 v = stored("password") == afterchange; expect("stored password not reverted by root's server", v, v)
 chown(UID); time.sleep(4)
 r, _ = login(UID, NEW); expect("user's server, new password", r, r == "accepted as runner")
