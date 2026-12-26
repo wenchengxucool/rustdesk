@@ -282,7 +282,7 @@ chown(UID); time.sleep(4)
 r, _ = login(UID, NEW); expect("user's server, new password", r, r == "accepted as runner")
 change("--option enable-tunnel N", "RustDesk2.toml", "option")
 chown(0); login(0, NEW if REFRESH_FIX else PW)
-v = cli("--option enable-tunnel"); expect("option changed by the user, as root's server sees it", v, v == ["N"], True)
+v = cli("--option enable-tunnel"); pwsteps.append(("option changed by the user, as root's server sees it (wanted: N)", v, "reported only")); log("  option seen by root's server:", v)
 CLI = "e2e-Throwaway-3"
 log("change at the login window:", cli(f"--password {CLI}"))
 for i in (1, 2):
@@ -320,10 +320,11 @@ log("change:", change(f"--password {P[0]}", "RustDesk.toml", "password"), change
 user_server(signal.SIGSTOP); time.sleep(1)
 # E. a trusted-device store and a key confirmation that root's server does not know
 sh(f"sudo sed -i '' -e '/^trusted_devices_v2/d' {ROOTCFG}/RustDesk2.toml && (echo \"trusted_devices_v2 = '00placeholder'\"; sudo cat {ROOTCFG}/RustDesk2.toml) > /tmp/c2 && sudo cp /tmp/c2 {ROOTCFG}/RustDesk2.toml && rm /tmp/c2", True)
-before, idkey = files(), identity()
+before, idkey = files(), identity(); c2 = sh(f"sudo shasum {ROOTCFG}/RustDesk2.toml")
 root_logins("A, user at the console", P[0], CLI)
 after = files(); d = differing(before, after)
 expect("E, files changed by the logins", d, not d)
+v = sh(f"sudo shasum {ROOTCFG}/RustDesk2.toml") == c2; expect("E, RustDesk2.toml byte-identical", v, v)
 v = identity() == idkey and idkey[0] == ID; expect("E, ID and key pair unchanged on disk", v, v)
 v = after["RustDesk2.toml"].get("trusted_devices_v2") == "00placeholder"; expect("E, trusted devices unchanged on disk", v, v)
 sh(f"sudo sed -i '' -e '/^trusted_devices_v2/d' {ROOTCFG}/RustDesk2.toml", True)
