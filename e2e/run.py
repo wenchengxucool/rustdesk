@@ -8,6 +8,7 @@ ID, PW = "987654321", "e2e-Throwaway-1"
 HOST = ("127.0.0.1", 21116)
 UID = os.getuid(); T0 = time.time()
 results, failures = [], []
+CONSOLE_FIX, REFRESH_FIX = BUILD in ("fix", "both"), BUILD in ("refresh", "both")
 
 
 def sh(c, check=False):
@@ -81,7 +82,7 @@ def phase(name, secs, want, probes=5, settle=5):
     held = {n: ("alive" if c.alive() else c.closed or "no traffic") for n, c in hold.items()}
     results.append(dict(phase=name, registers_by_uid=dict(who), logins_reached=dict(got), only_expected=ok, held=held))
     log("  registers by uid", dict(who), "| new logins reached", dict(got), "| held", held, "| OK" if ok else "| COMPETING/UNEXPECTED")
-    if BUILD == "fix" and not ok: failures.append(name)
+    if CONSOLE_FIX and not ok: failures.append(name)
     if any(v != "alive" for v in held.values()): failures.append(name + ": held connection lost")
 
 
@@ -156,7 +157,7 @@ for i in range(6):
     old = [x - t for x, o in regs(t) if o and o[0] != new]
     flips.append(dict(to=new, new_owner_registers_after=round(n[0], 2) if n else None, old_owner_last_register=round(old[-1], 2) if old else None))
 log("hand-over", flips)
-if BUILD == "fix" and any(f["new_owner_registers_after"] is None or f["new_owner_registers_after"] > 5 for f in flips): failures.append("hand-over slow")
+if CONSOLE_FIX and any(f["new_owner_registers_after"] is None or f["new_owner_registers_after"] > 5 for f in flips): failures.append("hand-over slow")
 # 7. the background server restarts
 pid = [p for u, p in servers() if u == 0]; sh(f"sudo kill -9 {pid[0]}") if pid else None
 hold.pop("root", None)
@@ -167,11 +168,85 @@ phase("login window server restarted in the background", 40, UID)
 log("cpu time:", sh("ps -axo uid,time,args | grep 'RustDesk --server' | grep -v grep"))
 for d in (f"{os.path.expanduser('~')}/Library/Logs/RustDesk", "/var/root/Library/Logs/RustDesk"):
     log("log lines", d, sh(f"sudo grep -rhoE 'another session has the console: (true|false)|server restart$' {d} | sort | uniq -c"))
-# 8. not installed: never held back
+# 8. the permanent password changed on the user's side, with root's server already running (#17859)
+SCRATCH = "/tmp/scratch"; os.makedirs(SCRATCH, exist_ok=True)
+ROOTCFG = f"/var/root/{pref}"
+
+
+def cli(a): return sh(f"sudo HOME={SCRATCH} {APP} {a}").splitlines()[-1:]
+
+
+def stored(k, f="RustDesk.toml"):
+    """A digest, so that nothing secret is printed."""
+    return sh(f"sudo awk '/^{k} =/,/]$|.$/' {ROOTCFG}/{f} | shasum | cut -c1-10")
+
+
+def server_uid(port):
+    o = sh(f"sudo lsof -nP -iTCP:{port} -Fpuc")
+    return {int(u) for c, u in re.findall(r"c(.*)\nu(\d+)", o) if "RustDesk" in c}
+
+
+def login(want, pw):
+    """Log in to `want`'s server through hbbs, asking again while hbbs routes to the other one."""
+    for _ in range(40):
+        try: addr = punch(HOST, ID, KEY)
+        except Exception as e: time.sleep(1); continue
+        if server_uid(addr[1]) != {want}: time.sleep(1); continue
+        try: c = Conn(HOST, ID, KEY, pw, addr)
+        except Exception as e: return str(e).replace("login: ", "rejected: "), None
+        return "accepted as " + c.user, c
+    return "no route", None
+
+
+pwsteps = []
+
+
+def expect(what, got, ok, bug=False):
+    """`bug`: what master is expected to get wrong."""
+    pwsteps.append((what, got, "yes" if ok else "**no**")); log(f"  {what}: {got} | {'OK' if ok else 'NOT OK'}")
+    if not ok and (REFRESH_FIX or not bug): failures.append(what)
+
+
+def change(cmd, f, k):
+    before = sh(f"sudo shasum {ROOTCFG}/{f}")
+    r = cli(cmd)
+    for _ in range(100):
+        if sh(f"sudo shasum {ROOTCFG}/{f}") != before: return r
+        time.sleep(0.1)
+    failures.append("root's service did not store: " + k); return r
+
+
+log("== password | servers", servers())
+rootpid = [p for u, p in servers() if u == 0]
+chown(0); time.sleep(3)
+r, held = login(0, PW); expect("login window, original password", r, r == "accepted as root")
+chown(UID); time.sleep(4)
+idkey = stored("enc_id"), stored("key_pair")
+NEW = "e2e-Throwaway-2"
+log("change from the user's side:", change(f"--password {NEW}", "RustDesk.toml", "password")); afterchange = stored("password")
+chown(0)
+r, c = login(0, NEW); expect("login window, new password right after the change", r, r == "accepted as root", True)
+r, _ = login(0, PW); expect("login window, old password", r, r.startswith("rejected"), True)
+expect("root's server was not restarted", [p for u, p in servers() if u == 0] == rootpid, [p for u, p in servers() if u == 0] == rootpid)
+time.sleep(8)
+v = held.alive() if held else None; expect("connection opened before the change is alive", v, bool(v))
+v = (stored("enc_id"), stored("key_pair")) == idkey; expect("ID and key pair unchanged on disk", v, v)
+v = stored("password") == afterchange; expect("stored password not reverted by root's server", v, v)
+chown(UID); time.sleep(4)
+r, _ = login(UID, NEW); expect("user's server, new password", r, r == "accepted as runner")
+change("--option enable-tunnel N", "RustDesk2.toml", "option")
+chown(0); login(0, NEW if REFRESH_FIX else PW)
+v = cli("--option enable-tunnel"); expect("option changed by the user, as root's server sees it", v, v == ["N"], True)
+CLI = "e2e-Throwaway-3"
+log("change at the login window:", cli(f"--password {CLI}"))
+for i in (1, 2):
+    r, _ = login(0, CLI); expect(f"password set at the login window by root, login {i}", r, r == "accepted as root")
+chown(UID)
+# 9. not installed: never held back
 hold.clear()
 sh(f"launchctl bootout gui/{UID}/com.carriez.RustDesk_server")
 sh("mkdir -p /tmp/portable && cp -R /Applications/RustDesk.app /tmp/portable/")
-if BUILD == "fix":
+if CONSOLE_FIX:
     for u, p in servers(): sh(f"sudo kill -STOP {p}")
 chown(502); t = time.time()
 port = subprocess.Popen(["/tmp/portable/RustDesk.app/Contents/MacOS/RustDesk", "--server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -183,8 +258,13 @@ port.kill(); chown(UID)
 
 out = ["", f"### {BUILD}", "| step | registrations by uid | new logins reached | only the console's server | held connections |", "|---|---|---|---|---|"]
 for x in results: out.append(f"| {x['phase']} | {x['registers_by_uid']} | {x['logins_reached']} | {'yes' if x['only_expected'] else '**no**'} | {x['held']} |")
+out += ["", "| password step | result | as wanted |", "|---|---|---|"] + [f"| {a} | {b} | {c} |" for a, b, c in pwsteps]
 out += ["", f"hand-over: `{json.dumps(flips)}`", "", f"portable registers: {mine}", "", f"failures: {failures}"]
 print("\n".join(out)); open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a").write("\n".join(out))
 competing = [x for x in results if x["phase"].startswith("user has the console") and not x["only_expected"]]
 sys.stdout.flush()
-os._exit((1 if failures else 0) if BUILD == "fix" else (0 if competing else 1))
+stale = [x for x in pwsteps if x[2] != "yes"]
+if not CONSOLE_FIX and not competing: failures.append("competition not reproduced")
+if not REFRESH_FIX and not stale: failures.append("stale password not reproduced")
+print("failures:", failures, flush=True)
+os._exit(1 if failures else 0)

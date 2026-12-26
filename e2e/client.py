@@ -55,8 +55,8 @@ def punch(host, id_, key):
 
 
 class Conn:
-    def __init__(self, host, id_, key, password):
-        self.addr = punch(host, id_, key)
+    def __init__(self, host, id_, key, password, addr=None):
+        self.addr = addr or punch(host, id_, key)
         self.closed = None; self.pings = 0; self.last = 0; self.tx = self.rx = 0
         for i in range(20):
             try: self.s = socket.create_connection(self.addr, 5); break
