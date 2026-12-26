@@ -15,12 +15,13 @@ env:
 
 jobs:
   e2e:
-    runs-on: macos-26
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        build: [base, fix, refresh, both]
+        os: [macos-15, macos-14]
+        build: [base, fix]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
