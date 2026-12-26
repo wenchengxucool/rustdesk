@@ -159,6 +159,15 @@ for i in range(6):
     flips.append(dict(to=new, new_owner_registers_after=round(n[0], 2) if n else None, old_owner_last_register=round(old[-1], 2) if old else None))
 log("hand-over", flips)
 if CONSOLE_FIX and any(f["new_owner_registers_after"] is None or f["new_owner_registers_after"] > 5 for f in flips): failures.append("hand-over slow")
+# 6b. what a remote user sees: one login per second while the user has the console
+time.sleep(5); each = []
+for i in range(60):
+    t = time.time()
+    try: c = Conn(HOST, ID, KEY, PW); each.append(c.user); c.close()
+    except Exception as e: each.append(f"{type(e).__name__}: {e}")
+    time.sleep(max(0, t + 1 - time.time()))
+log("one login per second, user at the console:", dict(Counter(each)), "".join({"runner": "u", "root": "R"}.get(x, "?") for x in each))
+if CONSOLE_FIX and set(each) != {"runner"}: failures.append("a login missed the console's server")
 # 7. the background server restarts
 pid = [p for u, p in servers() if u == 0]; sh(f"sudo kill -9 {pid[0]}") if pid else None
 hold.pop("root", None)
@@ -227,7 +236,7 @@ def handback(short, rounds=5):
     return dict(Counter(got))
 
 
-handbacks = {n: handback(n) for n in (0, 5)}
+handbacks = {n: handback(n, k) for n, k in ((0, 5), (5, 15))}
 for n, g in handbacks.items(): log(f"console handed back, {n} short connections before:", g)
 if set(handbacks[0]) != {"alive"}: failures.append("held connection lost on hand-back")
 
@@ -295,6 +304,7 @@ out = ["", f"### {BUILD}", "| step | registrations by uid | new logins reached |
 for x in results: out.append(f"| {x['phase']} | {x['registers_by_uid']} | {x['logins_reached']} | {'yes' if x['only_expected'] else '**no**'} | {x['held']} |")
 out += ["", "| password step | result | as wanted |", "|---|---|---|"] + [f"| {a} | {b} | {c} |" for a, b, c in pwsteps]
 out += ["", f"held connection to root's server after handing the console back, by number of short connections before: `{handbacks}`"]
+out += ["", f"one login per second for 60 s, user at the console: `{dict(Counter(each))}`"]
 out += ["", f"hand-over: `{json.dumps(flips)}`", "", f"portable registers: {mine}", "", f"failures: {failures}"]
 print("\n".join(out)); open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a").write("\n".join(out))
 competing = [x for x in results if x["phase"].startswith("user has the console") and not x["only_expected"]]
