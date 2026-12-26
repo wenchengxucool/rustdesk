@@ -8,6 +8,9 @@ import message_pb2 as m
 import rendezvous_pb2 as r
 
 
+TOTP = None  # a function that returns the current code
+
+
 def send(s, b):
     n = len(b)
     if n <= 0x3F: h = bytes([n << 2])
@@ -69,7 +72,7 @@ class Conn:
         x = m.Message(); x.public_key.asymmetric_value = bytes(sk.public_key)
         x.public_key.symmetric_value = crypto_box(key_, bytes(24), idpk.pk, bytes(sk))
         send(self.s, x.SerializeToString())
-        self.user = None
+        self.user = None; self.twofa = False
         while self.user is None:
             x = self.read(); u = x.WhichOneof("union")
             if u == "hash":
@@ -79,9 +82,12 @@ class Conn:
                 q.username = id_; q.password = hashlib.sha256(h + x.hash.challenge.encode()).digest()
                 q.my_id = "e2e"; q.my_name = "e2e"; q.version = "1.5.5"; q.my_platform = "Linux"
                 q.session_id = int.from_bytes(rnd(6), "little")
+                q.trusted_device_v2_supported = TOTP is not None
                 self.write(l)
             elif u == "test_delay": self.write(x)
             elif u == "login_response":
+                if x.login_response.error == "2FA Required" and TOTP:
+                    self.twofa = True; l = m.Message(); l.auth_2fa.code = TOTP(); self.write(l); continue
                 if x.login_response.error: raise RuntimeError("login: " + x.login_response.error)
                 self.user = x.login_response.peer_info.username
         threading.Thread(target=self.loop, daemon=True).start()

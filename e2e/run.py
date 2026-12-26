@@ -222,7 +222,7 @@ def login(want, pw):
         if server_uid(addr[1]) != {want}: time.sleep(1); continue
         try: c = Conn(HOST, ID, KEY, pw, addr)
         except Exception as e: return str(e).replace("login: ", "rejected: "), None
-        return "accepted as " + served_by(c), c
+        return "accepted as " + served_by(c) + (" after 2FA" if c.twofa else ""), c
     return "no route", None
 
 
@@ -400,6 +400,38 @@ log("D2 changed in root's files:", differing(before, files())); time.sleep(3)
 user_server(signal.SIGSTOP)
 for n, pw in (("the password set at the login window", P[4]), ("the user's password", P[3])):
     r, _ = login(0, pw); pwsteps.append((f"D2, after the key confirmation changed: {n}", r, "reported only")); log(f"  D2 {n}: {r}")
+user_server(signal.SIGCONT); time.sleep(2)
+# G. 2FA with trusted devices, on by default, set before root's server starts
+import base64, hashlib, hmac, client
+from nacl.secret import SecretBox
+SECRET = os.urandom(20)
+
+
+def totp():
+    d = hmac.new(SECRET, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest(); o = d[-1] & 15
+    return f"{(struct.unpack('>I', d[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** 6:06d}"
+
+
+uuid = re.search(r'"IOPlatformUUID" = "(.*?)"', sh("ioreg -rd1 -c IOPlatformExpertDevice")).group(1)
+enc = b"00" + base64.b64encode(b"\x01" + bytes(SecretBox(uuid.encode()[:32].ljust(32, b"\0")).encrypt(SECRET)))
+info = json.dumps(dict(name="e2e", secret=list(enc), digits=6, created_at=int(time.time() * 1000)))
+G = [f"e2e-Throwaway-{i}" for i in (11, 12)]
+log("== G", console(), servers()); time.sleep(4)
+change(f"--password {G[0]}", "RustDesk.toml", "password"); change(f"--option 2fa '{info}'", "RustDesk2.toml", "2fa")
+old = [p for u, p in servers() if u == 0]; sh(f"sudo kill -9 {old[0]}"); t = time.time()
+while not any(o and o[0] == 0 and o[1] not in old for _, o in regs(t)) and time.time() - t < 60: time.sleep(0.2)
+client.TOTP = totp
+user_server(signal.SIGSTOP)
+r, _ = login(0, G[0]); expect("G, 2FA, password from before root's server started", r, r == "accepted as root after 2FA")
+user_server(signal.SIGCONT); time.sleep(4)
+log("change:", change(f"--password {G[1]}", "RustDesk.toml", "password")); user_server(signal.SIGSTOP)
+r, _ = login(0, G[1]); expect("G, 2FA, new password", r, r == "accepted as root after 2FA", True)
+r, _ = login(0, G[0]); expect("G, 2FA, old password", r, r.startswith("rejected"), True)
+user_server(signal.SIGCONT); time.sleep(4)
+# H. the password is cleared
+log("== H:", change("--password ''", "RustDesk.toml", "password")); user_server(signal.SIGSTOP)
+for n, pw in (("last password", G[1]), ("password root's server had loaded", G[0])):
+    r, _ = login(0, pw); expect(f"H, password cleared: {n}", r, r.startswith("rejected"), True)
 user_server(signal.SIGCONT); time.sleep(2)
 # 9. not installed: never held back
 hold.clear()
