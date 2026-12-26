@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build: [refresh, both]
+        build: [refresh]
     steps:
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
@@ -41,7 +41,7 @@ jobs:
 
       - name: Use the variant's sources
         if: matrix.build == 'refresh'
-        run: git checkout a6be62e7283490f22618da8cb86f8f29e3f24166 -- src libs && git diff --stat "$BASE" -- src libs flutter
+        run: git checkout a6f533ccbfe1bfde64ffed6afd6b35a8f8714247 -- src libs && git diff --stat "$BASE" -- src libs flutter
 
       - name: Install build runtime
         run: |
@@ -159,7 +159,7 @@ jobs:
           ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
 
       - name: Run the Rust tests
-        if: matrix.build == 'both'
+        if: matrix.build == 'refresh'
         run: |
           FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
