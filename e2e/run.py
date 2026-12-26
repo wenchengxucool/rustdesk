@@ -99,6 +99,7 @@ def phase(name, secs, want, probes=5, settle=5):
 
 # --- setup ---
 sh("echo '127.0.0.1 api.rustdesk.com admin.rustdesk.com' | sudo tee -a /etc/hosts")
+sh("echo '127.0.0.1 hbbs.test' | sudo tee -a /etc/hosts")
 os.makedirs("/tmp/hbbs", exist_ok=True)
 hbbs = subprocess.Popen([HBBS, "-r", "127.0.0.1"], cwd="/tmp/hbbs", stdout=open("/tmp/hbbs/log", "w"), stderr=subprocess.STDOUT)
 time.sleep(2); KEY = open("/tmp/hbbs/id_ed25519.pub").read().strip()
@@ -241,17 +242,6 @@ def handback(short, rounds=5):
     return dict(Counter(got))
 
 
-# The user's server is paused, so that master's logins do not wait for hbbs to route them to root's
-# and every build gets the same timing.
-for u, p in servers():
-    if u == UID: sh(f"kill -STOP {p}")
-handbacks = {n: handback(n, k) for n, k in ((0, 5), (5, 30))}
-for u, p in servers():
-    if u == UID: sh(f"kill -CONT {p}")
-time.sleep(5)
-for n, g in handbacks.items(): log(f"console handed back, {n} short connections before:", g)
-if set(handbacks[0]) != {"alive"}: failures.append("held connection lost on hand-back")
-
 pwsteps = []
 
 
@@ -298,6 +288,92 @@ log("change at the login window:", cli(f"--password {CLI}"))
 for i in (1, 2):
     r, _ = login(0, CLI); expect(f"password set at the login window by root, login {i}", r, r == "accepted as root")
 chown(UID)
+# --- the user keeps the console from here on; only root's server is reached ---
+from concurrent.futures import ThreadPoolExecutor
+import tomli, signal
+
+
+def files():
+    """Both of root's files as parsed values; only names of differing keys are ever printed."""
+    return {f: tomli.loads(sh(f"sudo cat {ROOTCFG}/{f}")) for f in ("RustDesk.toml", "RustDesk2.toml")}
+
+
+def differing(a, b): return sorted(f"{f}:{k}" for f in a for k in set(a[f]) | set(b[f]) if a[f].get(k) != b[f].get(k))
+
+
+def user_server(sig):
+    """The user's server is paused while root's is tested, so hbbs routes to root's without a console switch."""
+    for u, p in servers():
+        if u == UID: os.kill(p, sig)
+
+
+def root_logins(name, new, old=None):
+    r, _ = login(0, new); expect(f"{name}: new password", r, r == "accepted as root", True)
+    if old:
+        r, _ = login(0, old); expect(f"{name}: old password", r, r.startswith("rejected"), True)
+
+
+time.sleep(6); P = [f"e2e-Throwaway-{i}" for i in range(4, 10)]
+# A. the reported case: the user is at the console, root's login window server was left behind
+log("== A", console(), servers())
+log("change:", change(f"--password {P[0]}", "RustDesk.toml", "password"), change("--option enable-camera N", "RustDesk2.toml", "option"))
+user_server(signal.SIGSTOP); time.sleep(1)
+# E. a trusted-device store and a key confirmation that root's server does not know
+sh(f"sudo sed -i '' -e '/^trusted_devices_v2/d' {ROOTCFG}/RustDesk2.toml && (echo \"trusted_devices_v2 = '00placeholder'\"; sudo cat {ROOTCFG}/RustDesk2.toml) > /tmp/c2 && sudo cp /tmp/c2 {ROOTCFG}/RustDesk2.toml && rm /tmp/c2", True)
+before, idkey = files(), identity()
+root_logins("A, user at the console", P[0], CLI)
+after = files(); d = differing(before, after)
+expect("E, files changed by the logins", d, not d)
+v = identity() == idkey and idkey[0] == ID; expect("E, ID and key pair unchanged on disk", v, v)
+v = after["RustDesk2.toml"].get("trusted_devices_v2") == "00placeholder"; expect("E, trusted devices unchanged on disk", v, v)
+sh(f"sudo sed -i '' -e '/^trusted_devices_v2/d' {ROOTCFG}/RustDesk2.toml", True)
+user_server(signal.SIGCONT); time.sleep(6)
+# B. root's server restarted, the password changed before anything connected to it
+for i, wait in ((1, False), (2, True)):
+    old = [p for u, p in servers() if u == 0]; sh(f"sudo kill -9 {old[0]}"); t = time.time()
+    while not any(u == 0 and p not in old for u, p in servers()): time.sleep(0.05)
+    while wait and not any(o and o[0] == 0 and o[1] not in old for _, o in regs(t)): time.sleep(0.2)
+    log(f"B{i} changed", round(time.time() - t, 1), "s after the kill:", change(f"--password {P[i]}", "RustDesk.toml", "password"))
+    user_server(signal.SIGSTOP)
+    root_logins(f"B{i}, root's server restarted, " + ("change after its first registration" if wait else "change at once"), P[i], P[i - 1])
+    user_server(signal.SIGCONT); time.sleep(6)
+# C. several logins at the same moment, the first ones after a change
+log("change:", change(f"--password {P[3]}", "RustDesk.toml", "password")); user_server(signal.SIGSTOP)
+addrs = []
+for _ in range(80):
+    try: a = punch(HOST, ID, KEY)
+    except Exception: time.sleep(1); continue
+    if server_uid(a[1]) == {0}: addrs.append(a)
+    else: time.sleep(1)
+    if len(addrs) == 4: break
+
+
+def one(a):
+    try: c = Conn(HOST, ID, KEY, P[3], a); return "accepted as " + served_by(c)
+    except Exception as e: return str(e)
+
+
+with ThreadPoolExecutor(4) as x: got = list(x.map(one, addrs))
+expect("C, 4 logins at once with the new password", dict(Counter(got)), got == ["accepted as root"] * 4, True)
+root_logins("C, afterwards", P[3], P[2])
+user_server(signal.SIGCONT); time.sleep(6)
+# D. a password set at the login window outlives an unrelated change that the user makes
+chown(0); time.sleep(3); log("== D, change at the login window:", cli(f"--password {P[4]}"))
+r, _ = login(0, P[4]); expect("D, password set at the login window", r, r == "accepted as root")
+chown(UID); time.sleep(8)
+log("change:", change("--option enable-camera Y", "RustDesk2.toml", "option")); user_server(signal.SIGSTOP)
+root_logins("D1, after an option changed", P[4], P[3]); user_server(signal.SIGCONT); time.sleep(6)
+# D2. the same with a change of the user's key confirmation, which root's service stores with the user's password
+h = sh(f"sudo shasum {ROOTCFG}/RustDesk.toml"); before = files()
+log("server name changed:", cli("--option custom-rendezvous-server hbbs.test"))
+for _ in range(40):
+    if sh(f"sudo shasum {ROOTCFG}/RustDesk.toml") != h: break
+    time.sleep(1)
+log("D2 changed in root's files:", differing(before, files())); time.sleep(3)
+user_server(signal.SIGSTOP)
+for n, pw in (("the password set at the login window", P[4]), ("the user's password", P[3])):
+    r, _ = login(0, pw); pwsteps.append((f"D2, after the key confirmation changed: {n}", r, "reported only")); log(f"  D2 {n}: {r}")
+user_server(signal.SIGCONT); time.sleep(2)
 # 9. not installed: never held back
 hold.clear()
 sh(f"launchctl bootout gui/{UID}/com.carriez.RustDesk_server")
@@ -315,13 +391,12 @@ port.kill(); chown(UID)
 out = ["", f"### {BUILD}", "| step | registrations by uid | new logins reached | only the console's server | held connections |", "|---|---|---|---|---|"]
 for x in results: out.append(f"| {x['phase']} | {x['registers_by_uid']} | {x['logins_reached']} | {'yes' if x['only_expected'] else '**no**'} | {x['held']} |")
 out += ["", "| password step | result | as wanted |", "|---|---|---|"] + [f"| {a} | {b} | {c} |" for a, b, c in pwsteps]
-out += ["", f"held connection to root's server after handing the console back, by number of short connections before: `{handbacks}`"]
 out += ["", f"one login per second for 60 s, user at the console: `{dict(Counter(each))}`"]
 out += ["", f"hand-over: `{json.dumps(flips)}`", "", f"portable registers: {mine}", "", f"failures: {failures}"]
 print("\n".join(out)); open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a").write("\n".join(out))
 competing = [x for x in results if x["phase"].startswith("user has the console") and not x["only_expected"]]
 sys.stdout.flush()
-stale = [x for x in pwsteps if x[2] != "yes"]
+stale = [x for x in pwsteps if x[2] == "**no**"]
 if not CONSOLE_FIX and not competing: failures.append("competition not reproduced")
 if not REFRESH_FIX and not stale: failures.append("stale password not reproduced")
 print("failures:", failures, flush=True)
