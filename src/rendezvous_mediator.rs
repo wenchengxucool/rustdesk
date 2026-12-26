@@ -241,6 +241,11 @@ impl IceRoute {
 static SHOULD_EXIT: AtomicBool = AtomicBool::new(false);
 static MANUAL_RESTARTED: AtomicBool = AtomicBool::new(false);
 static MANUAL_RESTART_NOTIFY: Notify = Notify::const_new();
+// The macOS LaunchAgent runs `--server` for the login window and for every logged-in user, all under
+// one ID, and the rendezvous server keeps only the last address. While another session has the
+// console, this process does not register; its established connections stay.
+#[cfg(target_os = "macos")]
+static CONSOLE_TAKEN: AtomicBool = AtomicBool::new(false);
 static SENT_REGISTER_PK: AtomicBool = AtomicBool::new(false);
 pub(crate) static NEEDS_DEPLOY: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "android")]
@@ -324,6 +329,19 @@ impl RendezvousMediator {
         log::info!("server restart");
     }
 
+    #[cfg(target_os = "macos")]
+    fn watch_console() {
+        CONSOLE_TAKEN.store(crate::ipc::is_console_taken(), Ordering::SeqCst);
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let taken = crate::ipc::is_console_taken();
+            if CONSOLE_TAKEN.swap(taken, Ordering::SeqCst) != taken {
+                log::info!("another session has the console: {taken}");
+                Self::restart();
+            }
+        });
+    }
+
     pub async fn start_all() {
         crate::test_nat_type();
         if config::is_outgoing_only() {
@@ -356,6 +374,10 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        #[cfg(target_os = "macos")]
+        if crate::platform::is_installed() && crate::is_server() {
+            Self::watch_console();
+        }
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
@@ -367,6 +389,13 @@ impl RendezvousMediator {
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                // Read after the flags are cleared, so a change that follows restarts this loop.
+                #[cfg(target_os = "macos")]
+                let servers = if CONSOLE_TAKEN.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    servers
+                };
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();

@@ -1606,6 +1606,18 @@ pub(crate) fn is_current_user_active() -> bool {
     active_uid() == Some(unsafe { hbb_common::libc::geteuid() })
 }
 
+/// Whether another session, a user's or the login window's, has the console.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_console_taken() -> bool {
+    is_console_taken_from(unsafe { hbb_common::libc::geteuid() }, active_uid())
+}
+
+/// An unknown console owner does not count, or nobody would be reachable.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn is_console_taken_from(uid: u32, console_uid: Option<u32>) -> bool {
+    console_uid.is_some_and(|console_uid| console_uid != uid)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn user_main_ipc_server_uid() -> ResultType<u32> {
     let server_uids = running_server_uids_for_current_exe()?;
@@ -2663,6 +2675,24 @@ mod test {
             .await
             .unwrap();
         probe.await.unwrap().unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_is_console_taken_from() {
+        const ROOT: u32 = 0;
+        const ALICE: u32 = 501;
+        const BOB: u32 = 502;
+        // Alice at the console, screen locked or not.
+        assert!(!is_console_taken_from(ALICE, Some(ALICE)));
+        assert!(is_console_taken_from(ROOT, Some(ALICE)));
+        assert!(is_console_taken_from(BOB, Some(ALICE)));
+        // Login window, with Alice's session in the background or nobody logged in.
+        assert!(!is_console_taken_from(ROOT, Some(ROOT)));
+        assert!(is_console_taken_from(ALICE, Some(ROOT)));
+        // Unknown owner: everyone stays reachable.
+        assert!(!is_console_taken_from(ROOT, None));
+        assert!(!is_console_taken_from(ALICE, None));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
