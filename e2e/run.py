@@ -211,6 +211,26 @@ def login(want, pw):
     return "no route", None
 
 
+# 7b. a connection to root's server while the user takes the console back, with and without
+# short connections closed at the login window before
+def handback(short, rounds=5):
+    got = []
+    for _ in range(rounds):
+        chown(0); time.sleep(3)
+        r, c = login(0, PW)
+        if not c: got.append("not connected: " + r); continue
+        for _ in range(short):
+            _, x = login(0, PW)
+            if x: x.close()
+        chown(UID); time.sleep(10)
+        got.append("alive" if c.alive() else c.closed or "no traffic"); c.close(); time.sleep(4)
+    return dict(Counter(got))
+
+
+handbacks = {n: handback(n) for n in (0, 5)}
+for n, g in handbacks.items(): log(f"console handed back, {n} short connections before:", g)
+if set(handbacks[0]) != {"alive"}: failures.append("held connection lost on hand-back")
+
 pwsteps = []
 
 
@@ -274,6 +294,7 @@ port.kill(); chown(UID)
 out = ["", f"### {BUILD}", "| step | registrations by uid | new logins reached | only the console's server | held connections |", "|---|---|---|---|---|"]
 for x in results: out.append(f"| {x['phase']} | {x['registers_by_uid']} | {x['logins_reached']} | {'yes' if x['only_expected'] else '**no**'} | {x['held']} |")
 out += ["", "| password step | result | as wanted |", "|---|---|---|"] + [f"| {a} | {b} | {c} |" for a, b, c in pwsteps]
+out += ["", f"held connection to root's server after handing the console back, by number of short connections before: `{handbacks}`"]
 out += ["", f"hand-over: `{json.dumps(flips)}`", "", f"portable registers: {mine}", "", f"failures: {failures}"]
 print("\n".join(out)); open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a").write("\n".join(out))
 competing = [x for x in results if x["phase"].startswith("user has the console") and not x["only_expected"]]
