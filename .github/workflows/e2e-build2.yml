@@ -41,7 +41,7 @@ jobs:
 
       - name: Use the variant's sources
         if: matrix.build == 'refresh'
-        run: git checkout 02d4352b109c3c88a44bb86201d0dc5135ce7f13 -- src libs && git diff --stat "$BASE" -- src libs flutter
+        run: git checkout 904e19b99b7cd4dba5c8764b4980ad5aa15af522 -- src libs && git diff --stat "$BASE" -- src libs flutter
 
       - name: Install build runtime
         run: |
