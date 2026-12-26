@@ -247,6 +247,7 @@ pub async fn create_tcp_connection(
             super::CHILD_PROCESS.lock().unwrap().push(task);
         }
         log::info!("wake up macos");
+        refresh_config_from_service().await;
     }
     Connection::start(
         addr,
@@ -837,6 +838,8 @@ pub async fn start_ipc_url_server() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn wait_initial_config_sync() {
     if crate::platform::is_root() {
+        #[cfg(target_os = "macos")]
+        tokio::spawn(watch_for_first_service_config());
         return;
     }
 
@@ -877,6 +880,101 @@ async fn wait_until_at_console() {
         hbb_common::sleep(1.0).await;
     }
     log::info!("back at the console, syncing config with root");
+}
+
+/// The config root's service had when this root `--server` last asked for it.
+#[cfg(target_os = "macos")]
+static SERVICE_CONFIG: Mutex<Option<(Config, HashMap<String, String>)>> = Mutex::new(None);
+
+/// The login window's `--server` loads the config once, while a user's `--server` hands its later
+/// changes, a new permanent password included, to root's service only. Take them over before a
+/// login. This never writes to the service.
+#[cfg(target_os = "macos")]
+async fn refresh_config_from_service() {
+    const LOG_INTERVAL: Duration = Duration::from_secs(60);
+    if !is_login_window_server() {
+        return;
+    }
+    if let Err(err) = apply_service_config_changes().await {
+        hbb_common::throttled_log!(
+            LOG_INTERVAL,
+            warn,
+            "Failed to refresh the config from root's service: {err}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_login_window_server() -> bool {
+    crate::is_server()
+        && crate::platform::is_installed()
+        && unsafe { hbb_common::libc::geteuid() } == 0
+}
+
+/// Without a first copy to compare with, no change could be told at the first login.
+#[cfg(target_os = "macos")]
+async fn watch_for_first_service_config() {
+    if !is_login_window_server() {
+        return;
+    }
+    while SERVICE_CONFIG.lock().unwrap().is_none() {
+        if apply_service_config_changes().await.is_err() {
+            hbb_common::sleep(1.0).await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn apply_service_config_changes() -> ResultType<()> {
+    const TIMEOUT_MS: u64 = 1000;
+    const MAX_ROUNDS: usize = 3;
+    let mut conn = crate::ipc::connect_root_service(TIMEOUT_MS).await?;
+    // Both processes store the same files. Asking again after each change makes sure that this
+    // process did not just store an older copy over a newer one.
+    for _ in 0..MAX_ROUNDS {
+        conn.send(&Data::SyncConfig(None)).await?;
+        let Some(Data::SyncConfig(Some(configs))) = conn.next_timeout(TIMEOUT_MS).await? else {
+            bail!("no config in the reply");
+        };
+        let (config, config2) = *configs;
+        // `Config2` also holds the trusted devices, but those are always read from the file.
+        let latest = (config.clone(), config2.options.clone());
+        let (config_changed, options_changed) = {
+            let seen = SERVICE_CONFIG.lock().unwrap();
+            let seen = seen.as_ref();
+            (
+                !config.is_empty() && has_service_changed(seen.map(|s| &s.0), &latest.0),
+                has_service_changed(seen.map(|s| &s.1), &latest.1),
+            )
+        };
+        if config_changed || options_changed {
+            let _chk = crate::ipc::CheckIfRestart::new();
+            let _chk_pk = crate::CheckIfResendPk::new();
+            crate::trusted_devices::config::update(move || {
+                let config = if config_changed { config } else { Config::get() };
+                let config2 = if options_changed {
+                    config2
+                } else {
+                    Config2::get_for_sync()?
+                };
+                crate::trusted_devices::config::sync_config(config, config2)
+            })
+            .await?;
+            log::info!("config refreshed from root's service");
+        }
+        *SERVICE_CONFIG.lock().unwrap() = Some(latest);
+        if !config_changed && !options_changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Only a change on the service's side counts, not a difference from this process: a password set
+/// with `sudo rustdesk --password` at the login window is stored by this process alone.
+#[cfg(any(target_os = "macos", test))]
+fn has_service_changed<T: PartialEq>(seen: Option<&T>, latest: &T) -> bool {
+    seen.is_some_and(|seen| seen != latest)
 }
 
 /// Returns true on macOS when another session took the console after the sync: the caller starts
@@ -1030,6 +1128,18 @@ pub async fn stop_main_window_process() {
         if let Err(e) = crate::platform::try_kill_rustdesk_main_window_process() {
             log::error!("kill failed: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod service_config_tests {
+    use super::has_service_changed;
+
+    #[test]
+    fn only_a_change_on_the_service_side_is_taken_over() {
+        assert!(!has_service_changed(None, &"old"));
+        assert!(!has_service_changed(Some(&"old"), &"old"));
+        assert!(has_service_changed(Some(&"old"), &"new"));
     }
 }
 
