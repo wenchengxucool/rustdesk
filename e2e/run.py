@@ -65,6 +65,16 @@ def console():
     return f"owner={os.stat('/dev/console').st_uid} session={n.group(1) if n else None}"
 
 
+def server_uid(port):
+    o = sh(f"sudo lsof -nP -iTCP:{port} -Fpuc")
+    return {int(u) for c, u in re.findall(r"c(.*)\nu(\d+)", o) if "RustDesk" in c}
+
+
+def served_by(c):
+    """Whose process holds the connection. The username in its reply is the console owner's, whoever answers."""
+    return "/".join({0: "root", UID: "runner"}.get(u, str(u)) for u in sorted(server_uid(c.addr[1]))) or "unknown"
+
+
 def chown(u): sh(f"sudo chown {u} /dev/console", True)
 
 
@@ -74,7 +84,7 @@ def phase(name, secs, want, probes=5, settle=5):
     time.sleep(settle); t1 = time.time(); got = Counter()
     for i in range(probes):
         try:
-            c = Conn(HOST, ID, KEY, PW); got[c.user] += 1; c.close()
+            c = Conn(HOST, ID, KEY, PW); got[served_by(c)] += 1; c.close()
         except Exception as e: got[f"{type(e).__name__}: {e}"] += 1
         time.sleep(max(0, t1 + (i + 1) * secs / probes - time.time()))
     who = Counter(o[0] if o else None for _, o in regs(t1))
@@ -117,7 +127,7 @@ def hold_as(name, user):
     for _ in range(30):
         try:
             c = Conn(HOST, ID, KEY, PW)
-            if c.user == user: hold[name] = c; log(f"holding a connection to {user}'s server"); return
+            if served_by(c) == user: hold[name] = c; log(f"holding a connection to {user}'s server"); return
             c.close()
         except Exception as e: log("hold:", e)
         time.sleep(2)
@@ -163,7 +173,7 @@ if CONSOLE_FIX and any(f["new_owner_registers_after"] is None or f["new_owner_re
 time.sleep(5); each = []
 for i in range(60):
     t = time.time()
-    try: c = Conn(HOST, ID, KEY, PW); each.append(c.user); c.close()
+    try: c = Conn(HOST, ID, KEY, PW); each.append(served_by(c)); c.close()
     except Exception as e: each.append(f"{type(e).__name__}: {e}")
     time.sleep(max(0, t + 1 - time.time()))
 log("one login per second, user at the console:", dict(Counter(each)), "".join({"runner": "u", "root": "R"}.get(x, "?") for x in each))
@@ -203,11 +213,6 @@ def identity():
     return i, hashlib.sha256(repr(c["key_pair"]).encode()).hexdigest()[:10]
 
 
-def server_uid(port):
-    o = sh(f"sudo lsof -nP -iTCP:{port} -Fpuc")
-    return {int(u) for c, u in re.findall(r"c(.*)\nu(\d+)", o) if "RustDesk" in c}
-
-
 def login(want, pw):
     """Log in to `want`'s server through hbbs, asking again while hbbs routes to the other one."""
     for _ in range(40):
@@ -216,7 +221,7 @@ def login(want, pw):
         if server_uid(addr[1]) != {want}: time.sleep(1); continue
         try: c = Conn(HOST, ID, KEY, pw, addr)
         except Exception as e: return str(e).replace("login: ", "rejected: "), None
-        return "accepted as " + c.user, c
+        return "accepted as " + served_by(c), c
     return "no route", None
 
 
@@ -236,7 +241,14 @@ def handback(short, rounds=5):
     return dict(Counter(got))
 
 
-handbacks = {n: handback(n, k) for n, k in ((0, 5), (5, 15))}
+# The user's server is paused, so that master's logins do not wait for hbbs to route them to root's
+# and every build gets the same timing.
+for u, p in servers():
+    if u == UID: sh(f"kill -STOP {p}")
+handbacks = {n: handback(n, k) for n, k in ((0, 5), (5, 30))}
+for u, p in servers():
+    if u == UID: sh(f"kill -CONT {p}")
+time.sleep(5)
 for n, g in handbacks.items(): log(f"console handed back, {n} short connections before:", g)
 if set(handbacks[0]) != {"alive"}: failures.append("held connection lost on hand-back")
 

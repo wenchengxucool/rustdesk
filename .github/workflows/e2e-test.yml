@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26]
-        build: [base, fix]
+        build: [base, fix, both]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
