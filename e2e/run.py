@@ -357,6 +357,7 @@ def one(a):
 with ThreadPoolExecutor(4) as x: got = list(x.map(one, addrs))
 expect("C, 4 logins at once with the new password", dict(Counter(got)), got == ["accepted as root"] * 4, True)
 root_logins("C, afterwards", P[3], P[2])
+time.sleep(61)  # past "Please try 1 minute later", which wrong passwords before this can cause
 # F. connections that have their salt already when the password changes
 gate = threading.Event(); waiting = []
 
@@ -383,20 +384,20 @@ with ThreadPoolExecutor(2) as x:
     r = [f.result() for f in fs]
 expect("F, waiting since before the change: new password", r[0], r[0] == "accepted as root", True)
 expect("F, waiting since before the change: old password", r[1], r[1].startswith("login: "), True)
-P[3] = NEWF; time.sleep(6)
+P[3] = NEWF; time.sleep(61)
 # D. a password set at the login window outlives an unrelated change that the user makes
 chown(0); time.sleep(3); log("== D, change at the login window:", cli(f"--password {P[4]}"))
 r, _ = login(0, P[4]); expect("D, password set at the login window", r, r == "accepted as root")
 chown(UID); time.sleep(8)
 log("change:", change("--option enable-camera Y", "RustDesk2.toml", "option")); user_server(signal.SIGSTOP)
-root_logins("D1, after an option changed", P[4], P[3]); user_server(signal.SIGCONT); time.sleep(6)
+time.sleep(61); root_logins("D1, after an option changed", P[4], P[3]); user_server(signal.SIGCONT); time.sleep(6)
 # D2. the same with a change of the user's key confirmation, which root's service stores with the user's password
 h = sh(f"sudo shasum {ROOTCFG}/RustDesk.toml"); before = files()
 log("server name changed:", cli("--option custom-rendezvous-server hbbs.test"))
 for _ in range(40):
     if sh(f"sudo shasum {ROOTCFG}/RustDesk.toml") != h: break
     time.sleep(1)
-log("D2 changed in root's files:", differing(before, files())); time.sleep(3)
+log("D2 changed in root's files:", differing(before, files())); time.sleep(61)
 user_server(signal.SIGSTOP)
 for n, pw in (("the password set at the login window", P[4]), ("the user's password", P[3])):
     r, _ = login(0, pw); pwsteps.append((f"D2, after the key confirmation changed: {n}", r, "reported only")); log(f"  D2 {n}: {r}")
